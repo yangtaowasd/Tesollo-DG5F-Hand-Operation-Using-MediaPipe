@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.vscode/
+*.log
+
+build/
+install/
+log/
+
+*.mp4
+*.avi
+*.bag
+*.db3

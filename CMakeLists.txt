@@ -61,21 +61,6 @@ target_link_libraries(hand_driver
   Boost::system
   Threads::Threads
 )
-
-add_executable(position_to_angles_like_ik
-  src/position_to_angles_like_ik.cpp
-)
-
-ament_target_dependencies(position_to_angles_like_ik
-  rclcpp
-  std_msgs
-)
-
-install(TARGETS
-  position_to_angles_like_ik
-  DESTINATION lib/${PROJECT_NAME}
-)
-
 # target_include_directories(camera_pub_landmark_sub PUBLIC
 #   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 #   $<INSTALL_INTERFACE:include>
@@ -100,7 +85,6 @@ install(TARGETS
 
 install(PROGRAMS
   src/mediapipe_node_v2.py
-  src/test.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
