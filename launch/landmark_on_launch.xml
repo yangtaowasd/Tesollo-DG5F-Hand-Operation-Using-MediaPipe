@@ -1,0 +1,36 @@
+<launch>
+
+  <node
+    pkg="demo"
+    exec="mediapipe_node_v2.py"
+    name="mediapipe_node"
+    output="screen">
+
+  </node>
+
+
+  <node
+    pkg="demo"
+    exec="position_to_angles"
+    name="position_to_angles"
+    output="screen">
+
+    <!-- Important: IK should use world landmarks -->
+    <param name="landmarks_topic" value="/hand_world_landmarks"/>
+
+    <param name="joint_state_topic" value="/joint_states"/>
+    <param name="target_joint_topic" value="/target_joint"/>
+
+
+  </node>
+
+
+  <node
+    pkg="demo"
+    exec="hand_driver"
+    name="hand_driver"
+    output="screen">
+
+  </node>
+
+</launch>
