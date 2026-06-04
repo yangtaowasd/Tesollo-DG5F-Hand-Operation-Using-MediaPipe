@@ -1,10 +1,19 @@
 <launch>
+  <arg name="use_camera_topic" default="false"/>
+  <arg name="camera_id" default="0"/>
+  <arg name="image_topic" default="/front_camera/image_raw"/>
+  <arg name="show_gui" default="true"/>
 
   <node
     pkg="demo"
     exec="mediapipe_node_v2.py"
     name="mediapipe_node"
     output="screen">
+
+    <param name="use_camera_topic" value="$(var use_camera_topic)"/>
+    <param name="camera_id" value="$(var camera_id)"/>
+    <param name="image_topic" value="$(var image_topic)"/>
+    <param name="show_gui" value="$(var show_gui)"/>
 
   </node>
 

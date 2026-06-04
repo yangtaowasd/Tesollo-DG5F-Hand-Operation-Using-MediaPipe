@@ -6,7 +6,8 @@ mediapipe_node.py
 
 这个 node 的作用：
 
-1. 订阅相机图像：
+1. 直接打开 OpenCV 摄像头，或订阅相机图像：
+     /dev/video0
      /camera/image_raw
 
 2. 使用 MediaPipe HandLandmarker
@@ -53,6 +54,14 @@ from std_msgs.msg import Float32MultiArray, MultiArrayDimension
 from cv_bridge import CvBridge
 
 
+def parameter_to_bool(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(value)
+
+
 class MediaPipeNode(Node):
     def __init__(self):
         super().__init__('mediapipe_node')
@@ -60,6 +69,11 @@ class MediaPipeNode(Node):
         # ============================================================
         # 参数声明
         # ============================================================
+        self.declare_parameter('use_camera_topic', False)
+        self.declare_parameter('camera_id', 0)
+        self.declare_parameter('camera_width', 640)
+        self.declare_parameter('camera_height', 480)
+        self.declare_parameter('camera_fps', 30.0)
         self.declare_parameter('image_topic', '/camera/image_raw')
 
         # 正式输出：world 坐标
@@ -72,6 +86,9 @@ class MediaPipeNode(Node):
         # 画完关键点后的图像
         self.declare_parameter('debug_image_topic', '/mediapipe/debug_image')
 
+        # 是否弹出 OpenCV 预览窗口
+        self.declare_parameter('show_gui', True)
+
         # hand_landmarker.task 模型文件路径
         self.declare_parameter('model_path', '/home/yang/demo_ws/src/demo/models/hand_landmarker.task')
 
@@ -81,10 +98,18 @@ class MediaPipeNode(Node):
         self.declare_parameter('min_hand_presence_confidence', 0.5)
         self.declare_parameter('min_tracking_confidence', 0.5)
 
+        self.use_camera_topic = parameter_to_bool(
+            self.get_parameter('use_camera_topic').value
+        )
+        self.camera_id = int(self.get_parameter('camera_id').value)
+        self.camera_width = int(self.get_parameter('camera_width').value)
+        self.camera_height = int(self.get_parameter('camera_height').value)
+        self.camera_fps = float(self.get_parameter('camera_fps').value)
         self.image_topic = self.get_parameter('image_topic').value
         self.world_landmark_topic = self.get_parameter('world_landmark_topic').value
         self.landmark_topic = self.get_parameter('landmark_topic').value
         self.debug_image_topic = self.get_parameter('debug_image_topic').value
+        self.show_gui = parameter_to_bool(self.get_parameter('show_gui').value)
         self.model_path = self.get_parameter('model_path').value
 
         self.num_hands = int(self.get_parameter('num_hands').value)
@@ -105,6 +130,14 @@ class MediaPipeNode(Node):
             raise RuntimeError(f'MediaPipe 模型文件不存在: {self.model_path}')
 
         self.bridge = CvBridge()
+        self.gui_window_name = 'MediaPipe Hand'
+        self.gui_available = self.show_gui and bool(os.environ.get('DISPLAY'))
+        self.gui_error_reported = False
+
+        if self.show_gui and not self.gui_available:
+            self.get_logger().warn(
+                'show_gui=true, but DISPLAY is not set. OpenCV window is disabled.'
+            )
 
         # ============================================================
         # QoS
@@ -137,15 +170,29 @@ class MediaPipeNode(Node):
             10
         )
 
+        self.received_image_count = 0
+        self.no_image_warned = False
+        self.image_sub = None
+        self.image_status_timer = None
+        self.cap = None
+        self.capture_timer = None
+
         # ============================================================
-        # Subscriber
+        # Image input
         # ============================================================
-        self.image_sub = self.create_subscription(
-            Image,
-            self.image_topic,
-            self.image_callback,
-            image_qos
-        )
+        if self.use_camera_topic:
+            self.image_sub = self.create_subscription(
+                Image,
+                self.image_topic,
+                self.image_callback,
+                image_qos
+            )
+            self.image_status_timer = self.create_timer(
+                3.0,
+                self.check_image_input
+            )
+        else:
+            self.start_camera_capture()
 
         # ============================================================
         # MediaPipe HandLandmarker, LIVE_STREAM 模式
@@ -181,6 +228,12 @@ class MediaPipeNode(Node):
         self.header_lock = threading.Lock()
         self.header_buffer = OrderedDict()
         self.header_buffer_max_size = 30
+        self.gui_frame_lock = threading.Lock()
+        self.latest_gui_frame = None
+        self.gui_timer = None
+
+        if self.gui_available:
+            self.gui_timer = self.create_timer(1.0 / 30.0, self.update_gui)
 
         self.get_logger().info('============================================')
         self.get_logger().info('mediapipe_node started')
@@ -188,8 +241,14 @@ class MediaPipeNode(Node):
         self.get_logger().info(f'world_landmark_topic : {self.world_landmark_topic}')
         self.get_logger().info(f'landmark_topic       : {self.landmark_topic}')
         self.get_logger().info(f'debug_image_topic    : {self.debug_image_topic}')
+        self.get_logger().info(f'use_camera_topic     : {self.use_camera_topic}')
+        if self.use_camera_topic:
+            self.get_logger().info(f'image_topic          : {self.image_topic}')
+        else:
+            self.get_logger().info(f'camera_id            : {self.camera_id}')
         self.get_logger().info(f'model_path           : {self.model_path}')
         self.get_logger().info(f'num_hands            : {self.num_hands}')
+        self.get_logger().info(f'show_gui             : {self.show_gui}')
         self.get_logger().info('MediaPipe mode       : LIVE_STREAM')
         self.get_logger().info('============================================')
 
@@ -203,12 +262,53 @@ class MediaPipeNode(Node):
         """
 
         try:
+            self.received_image_count += 1
+
             # ROS Image -> OpenCV BGR
             bgr_image = self.bridge.imgmsg_to_cv2(
                 msg,
                 desired_encoding='bgr8'
             )
+            self.process_bgr_image(bgr_image, msg.header)
 
+        except Exception as e:
+            self.get_logger().error(f'image_callback error: {e}')
+
+    def start_camera_capture(self):
+        self.cap = cv2.VideoCapture(self.camera_id)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.camera_width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.camera_height)
+        self.cap.set(cv2.CAP_PROP_FPS, self.camera_fps)
+
+        if not self.cap.isOpened():
+            raise RuntimeError(f'Cannot open camera_id={self.camera_id}')
+
+        interval = 1.0 / max(self.camera_fps, 1.0)
+        self.capture_timer = self.create_timer(interval, self.capture_camera_frame)
+        self.get_logger().info(
+            f'OpenCV camera started: camera_id={self.camera_id}, '
+            f'{self.camera_width}x{self.camera_height}@{self.camera_fps:g}'
+        )
+
+    def capture_camera_frame(self):
+        try:
+            ok, bgr_image = self.cap.read()
+            if not ok or bgr_image is None:
+                if not self.no_image_warned:
+                    self.get_logger().warn(
+                        f'Camera {self.camera_id} opened, but no frame was read yet.'
+                    )
+                    self.no_image_warned = True
+                return
+
+            self.received_image_count += 1
+            self.process_bgr_image(bgr_image, None)
+
+        except Exception as e:
+            self.get_logger().error(f'capture_camera_frame error: {e}')
+
+    def process_bgr_image(self, bgr_image, header):
+        try:
             # OpenCV BGR -> MediaPipe RGB
             rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
             rgb_image = np.ascontiguousarray(rgb_image)
@@ -218,13 +318,14 @@ class MediaPipeNode(Node):
                 data=rgb_image
             )
 
-            # 从 ROS header 取时间戳
-            timestamp_ms = int(
-                msg.header.stamp.sec * 1000 +
-                msg.header.stamp.nanosec / 1_000_000
-            )
+            timestamp_ms = 0
+            if header is not None:
+                timestamp_ms = int(
+                    header.stamp.sec * 1000 +
+                    header.stamp.nanosec / 1_000_000
+                )
 
-            # 如果相机 stamp 为空，就用当前 ROS 时间
+            # 如果相机 stamp 为空，或者是 OpenCV 直连摄像头，就用当前 ROS 时间
             if timestamp_ms <= 0:
                 timestamp_ms = int(
                     self.get_clock().now().nanoseconds / 1_000_000
@@ -238,7 +339,7 @@ class MediaPipeNode(Node):
 
             # 保存 header
             with self.header_lock:
-                self.header_buffer[timestamp_ms] = msg.header
+                self.header_buffer[timestamp_ms] = header
 
                 while len(self.header_buffer) > self.header_buffer_max_size:
                     self.header_buffer.popitem(last=False)
@@ -247,7 +348,20 @@ class MediaPipeNode(Node):
             self.landmarker.detect_async(mp_image, timestamp_ms)
 
         except Exception as e:
-            self.get_logger().error(f'image_callback error: {e}')
+            self.get_logger().error(f'process_bgr_image error: {e}')
+
+    def check_image_input(self):
+        if self.received_image_count > 0:
+            if self.image_status_timer is not None:
+                self.image_status_timer.cancel()
+                self.image_status_timer = None
+            return
+
+        if not self.no_image_warned:
+            self.get_logger().warn(
+                f'No images received yet. Waiting for sensor_msgs/Image on {self.image_topic}'
+            )
+            self.no_image_warned = True
 
     def mediapipe_result_callback(self, result, output_image: mp.Image, timestamp_ms: int):
         """
@@ -301,6 +415,7 @@ class MediaPipeNode(Node):
                 debug_msg.header.stamp = self.get_clock().now().to_msg()
 
             self.debug_image_pub.publish(debug_msg)
+            self.show_debug_image(annotated_bgr)
 
         except Exception as e:
             self.get_logger().error(f'mediapipe_result_callback error: {e}')
@@ -404,6 +519,63 @@ class MediaPipeNode(Node):
             debug_msg.header.stamp = self.get_clock().now().to_msg()
 
         self.debug_image_pub.publish(debug_msg)
+        self.show_debug_image(bgr_image)
+
+    def show_debug_image(self, bgr_image):
+        if not self.gui_available:
+            return
+
+        with self.gui_frame_lock:
+            self.latest_gui_frame = bgr_image.copy()
+
+    def update_gui(self):
+        if not self.gui_available:
+            return
+
+        try:
+            with self.gui_frame_lock:
+                frame = (
+                    self.latest_gui_frame.copy()
+                    if self.latest_gui_frame is not None
+                    else self.make_waiting_gui_image()
+                )
+
+            cv2.imshow(self.gui_window_name, frame)
+            cv2.waitKey(1)
+        except Exception as e:
+            self.gui_available = False
+            if self.gui_timer is not None:
+                self.gui_timer.cancel()
+                self.gui_timer = None
+            if not self.gui_error_reported:
+                self.get_logger().error(
+                    f'OpenCV GUI failed, disabling window: {e}'
+                )
+                self.gui_error_reported = True
+
+    def make_waiting_gui_image(self):
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(
+            image,
+            'Waiting for image...',
+            (115, 235),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            (220, 220, 220),
+            2,
+            cv2.LINE_AA
+        )
+        cv2.putText(
+            image,
+            self.image_topic,
+            (115, 275),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (160, 160, 160),
+            1,
+            cv2.LINE_AA
+        )
+        return image
 
     def destroy_node(self):
         """
@@ -415,6 +587,18 @@ class MediaPipeNode(Node):
                 self.landmarker.close()
         except Exception as e:
             self.get_logger().warn(f'landmarker close failed: {e}')
+
+        if getattr(self, 'cap', None) is not None:
+            try:
+                self.cap.release()
+            except Exception as e:
+                self.get_logger().warn(f'camera release failed: {e}')
+
+        if getattr(self, 'gui_available', False):
+            try:
+                cv2.destroyWindow(self.gui_window_name)
+            except Exception as e:
+                self.get_logger().warn(f'GUI window close failed: {e}')
 
         super().destroy_node()
 
