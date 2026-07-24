@@ -1,0 +1,79 @@
+<launch>
+  <arg name="use_camera_topic" default="false"/>
+  <arg name="camera_id" default="0"/>
+  <arg name="image_topic" default="/front_camera/image_raw"/>
+  <arg name="show_gui" default="true"/>
+  <arg name="dry_run" default="true"/>
+  <arg name="hand_ip" default="169.254.186.72"/>
+  <arg name="hand_type" default="right"/>
+  <arg name="retarget_mode" default="adaptive_analytical"/>
+  <arg name="relative_depth_scale" default="0.35"/>
+  <arg name="filter_min_cutoff" default="1.2"/>
+  <arg name="filter_beta" default="0.08"/>
+  <arg name="optimizer_norm_delta" default="0.06"/>
+  <arg name="optimizer_maximum_evaluations" default="50"/>
+  <arg name="pinch_distance_near_cm" default="2.0"/>
+  <arg name="pinch_distance_far_cm" default="4.0"/>
+  <arg name="maximum_tip_mix" default="0.7"/>
+  <arg
+    name="urdf_path"
+    default="$(find-pkg-share demo)/urdf/dg5f_right.urdf"/>
+
+  <node
+    pkg="demo"
+    exec="mediapipe_node.py"
+    name="mediapipe_node"
+    output="screen">
+
+    <param name="use_camera_topic" value="$(var use_camera_topic)"/>
+    <param name="camera_id" value="$(var camera_id)"/>
+    <param name="image_topic" value="$(var image_topic)"/>
+    <param name="show_gui" value="$(var show_gui)"/>
+
+  </node>
+
+
+  <node
+    pkg="demo"
+    exec="position_to_angles"
+    name="position_to_angles"
+    output="screen">
+
+    <param name="retarget_mode" value="$(var retarget_mode)"/>
+    <param name="world_landmarks_topic" value="/hand_world_landmarks"/>
+    <param name="image_landmarks_topic" value="/hand_image_landmarks"/>
+    <param name="relative_depth_scale" value="$(var relative_depth_scale)"/>
+    <param name="filter_min_cutoff" value="$(var filter_min_cutoff)"/>
+    <param name="filter_beta" value="$(var filter_beta)"/>
+    <param name="optimizer.norm_delta" value="$(var optimizer_norm_delta)"/>
+    <param
+      name="optimizer.maximum_evaluations"
+      value="$(var optimizer_maximum_evaluations)"/>
+    <param
+      name="optimizer.pinch_distance_near_cm"
+      value="$(var pinch_distance_near_cm)"/>
+    <param
+      name="optimizer.pinch_distance_far_cm"
+      value="$(var pinch_distance_far_cm)"/>
+    <param name="optimizer.maximum_tip_mix" value="$(var maximum_tip_mix)"/>
+    <param name="target_joint_topic" value="/target_joint"/>
+    <param name="hand_type" value="$(var hand_type)"/>
+    <param name="urdf_path" value="$(var urdf_path)"/>
+
+  </node>
+
+
+  <node
+    pkg="demo"
+    exec="hand_driver"
+    name="hand_driver"
+    output="screen">
+
+    <param name="dry_run" value="$(var dry_run)"/>
+    <param name="ip" value="$(var hand_ip)"/>
+    <param name="hand_type" value="$(var hand_type)"/>
+    <param name="urdf_path" value="$(var urdf_path)"/>
+
+  </node>
+
+</launch>

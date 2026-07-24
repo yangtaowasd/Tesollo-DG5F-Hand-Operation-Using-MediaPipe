@@ -13,8 +13,9 @@ mediapipe_node.py
 2. 使用 MediaPipe HandLandmarker
    并且运行模式是 LIVE_STREAM
 
-3. 输出 MediaPipe world landmarks：
+3. 输出 MediaPipe 关键点：
      /hand_world_landmarks
+     /hand_image_landmarks
      /hand_landmarks
 
    数据格式：
@@ -52,6 +53,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray, MultiArrayDimension
 from cv_bridge import CvBridge
+from ament_index_python.packages import get_package_share_directory
 
 
 def parameter_to_bool(value):
@@ -78,6 +80,7 @@ class MediaPipeNode(Node):
 
         # 正式输出：world 坐标
         self.declare_parameter('world_landmark_topic', '/hand_world_landmarks')
+        self.declare_parameter('image_landmark_topic', '/hand_image_landmarks')
 
         # 兼容你之前 position_to_angles 用的 /hand_landmarks
         # 注意：这里也输出 world 坐标，不是 image 坐标
@@ -89,8 +92,12 @@ class MediaPipeNode(Node):
         # 是否弹出 OpenCV 预览窗口
         self.declare_parameter('show_gui', True)
 
-        # hand_landmarker.task 模型文件路径
-        self.declare_parameter('model_path', '/home/yang/demo_ws/src/demo/models/hand_landmarker.task')
+        default_model_path = os.path.join(
+            get_package_share_directory('demo'),
+            'models',
+            'hand_landmarker.task'
+        )
+        self.declare_parameter('model_path', default_model_path)
 
         # MediaPipe 参数
         self.declare_parameter('num_hands', 1)
@@ -107,6 +114,7 @@ class MediaPipeNode(Node):
         self.camera_fps = float(self.get_parameter('camera_fps').value)
         self.image_topic = self.get_parameter('image_topic').value
         self.world_landmark_topic = self.get_parameter('world_landmark_topic').value
+        self.image_landmark_topic = self.get_parameter('image_landmark_topic').value
         self.landmark_topic = self.get_parameter('landmark_topic').value
         self.debug_image_topic = self.get_parameter('debug_image_topic').value
         self.show_gui = parameter_to_bool(self.get_parameter('show_gui').value)
@@ -155,6 +163,12 @@ class MediaPipeNode(Node):
         self.world_pub = self.create_publisher(
             Float32MultiArray,
             self.world_landmark_topic,
+            10
+        )
+
+        self.image_landmark_pub = self.create_publisher(
+            Float32MultiArray,
+            self.image_landmark_topic,
             10
         )
 
@@ -239,6 +253,7 @@ class MediaPipeNode(Node):
         self.get_logger().info('mediapipe_node started')
         self.get_logger().info(f'image_topic          : {self.image_topic}')
         self.get_logger().info(f'world_landmark_topic : {self.world_landmark_topic}')
+        self.get_logger().info(f'image_landmark_topic : {self.image_landmark_topic}')
         self.get_logger().info(f'landmark_topic       : {self.landmark_topic}')
         self.get_logger().info(f'debug_image_topic    : {self.debug_image_topic}')
         self.get_logger().info(f'use_camera_topic     : {self.use_camera_topic}')
@@ -386,11 +401,15 @@ class MediaPipeNode(Node):
             # ========================================================
             # 1. 发布 world 坐标
             # ========================================================
-            world_msg = self.make_world_landmark_msg(
+            world_msg = self.make_landmark_msg(
                 result.hand_world_landmarks
+            )
+            image_msg = self.make_landmark_msg(
+                result.hand_landmarks
             )
 
             self.world_pub.publish(world_msg)
+            self.image_landmark_pub.publish(image_msg)
 
             # 兼容旧程序：
             # /hand_landmarks 也发同样的 world 坐标
@@ -420,9 +439,9 @@ class MediaPipeNode(Node):
         except Exception as e:
             self.get_logger().error(f'mediapipe_result_callback error: {e}')
 
-    def make_world_landmark_msg(self, hand_world_landmarks) -> Float32MultiArray:
+    def make_landmark_msg(self, hand_landmarks) -> Float32MultiArray:
         """
-        把 MediaPipe world landmarks 转成 Float32MultiArray。
+        把 MediaPipe landmarks 转成 Float32MultiArray。
 
         单手时：
           data 长度 = 21 * 3 = 63
@@ -441,7 +460,7 @@ class MediaPipeNode(Node):
 
         msg = Float32MultiArray()
 
-        hand_count = len(hand_world_landmarks)
+        hand_count = len(hand_landmarks)
 
         msg.layout.dim = [
             MultiArrayDimension(
@@ -463,8 +482,8 @@ class MediaPipeNode(Node):
 
         data = []
 
-        for one_hand_world in hand_world_landmarks:
-            for lm in one_hand_world:
+        for one_hand in hand_landmarks:
+            for lm in one_hand:
                 data.append(float(lm.x))
                 data.append(float(lm.y))
                 data.append(float(lm.z))

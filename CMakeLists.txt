@@ -9,63 +9,47 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 
 find_package(rclcpp REQUIRED)
-find_package(rclpy REQUIRED)
-
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
-
-find_package(cv_bridge REQUIRED)
-find_package(OpenCV REQUIRED)
+find_package(urdf REQUIRED)
+find_package(NLopt REQUIRED)
 
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(Threads REQUIRED)
 
-# add_executable(camera_pub_landmark_sub
-#   src/camera_pub_landmark_sub.cpp
-# )
-
 add_executable(hand_driver
-  src/hand_driver_v2.cpp
+  src/hand_driver.cpp
 )
 
 add_executable(position_to_angles
-  src/position_to_angles_v4.cpp
+  src/position_to_angles.cpp
 )
-
-# ament_target_dependencies(camera_pub_landmark_sub
-#   rclcpp
-#   sensor_msgs
-#   std_msgs
-#   cv_bridge
-# )
 
 ament_target_dependencies(hand_driver
   rclcpp
   std_msgs
   sensor_msgs
+  urdf
+  ament_index_cpp
 )
 
 ament_target_dependencies(position_to_angles
   rclcpp
   std_msgs
-  sensor_msgs
+  urdf
+  ament_index_cpp
 )
-
-# target_link_libraries(camera_pub_landmark_sub
-#   ${OpenCV_LIBRARIES}
-# )
 
 target_link_libraries(hand_driver
   Boost::system
   Threads::Threads
 )
-# target_include_directories(camera_pub_landmark_sub PUBLIC
-#   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-#   $<INSTALL_INTERFACE:include>
-# )
-
+target_link_libraries(position_to_angles
+  NLopt::nlopt_cxx
+)
 target_include_directories(hand_driver PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -77,14 +61,13 @@ target_include_directories(position_to_angles PUBLIC
 )
 
 install(TARGETS
-  # camera_pub_landmark_sub
   hand_driver
   position_to_angles
   DESTINATION lib/${PROJECT_NAME}
 )
 
 install(PROGRAMS
-  src/mediapipe_node_v2.py
+  src/mediapipe_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -94,8 +77,39 @@ install(DIRECTORY
 )
 
 install(DIRECTORY
-  launch
+  launch/
   DESTINATION share/${PROJECT_NAME}
 )
+
+install(DIRECTORY
+  models/
+  DESTINATION share/${PROJECT_NAME}/models
+)
+
+install(DIRECTORY
+  urdf/
+  DESTINATION share/${PROJECT_NAME}/urdf
+)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
+  ament_add_gtest(test_hand_retargeting
+    test/test_hand_retargeting.cpp
+  )
+  target_include_directories(test_hand_retargeting PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  ament_target_dependencies(test_hand_retargeting
+    urdf
+    ament_index_cpp
+  )
+  target_link_libraries(test_hand_retargeting
+    NLopt::nlopt_cxx
+  )
+  target_compile_definitions(test_hand_retargeting PRIVATE
+    DEMO_TEST_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/urdf/dg5f_right.urdf"
+  )
+endif()
 
 ament_package()
