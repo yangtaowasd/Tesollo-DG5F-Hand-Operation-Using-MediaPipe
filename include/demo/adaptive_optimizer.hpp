@@ -24,12 +24,17 @@ struct AdaptiveOptimizerConfig
   double huber_delta_cm{2.0};
   double huber_direction_delta{0.5};
   double norm_delta{0.06};
+  // Tip position is activated by pinch_mix; direction covers all 15 bones.
   double position_weight{1.0};
   double direction_weight{10.0};
   double full_hand_weight{1.0};
   double pinch_distance_near_cm{2.0};
   double pinch_distance_far_cm{4.0};
   double maximum_tip_mix{0.7};
+  double thumb_specialization_weight{4.0};
+  double pinky_specialization_weight{4.0};
+  // Maximum anatomically allowed backward bend of PIP/DIP joints, in radians.
+  double maximum_hyperextension{0.0};
   int maximum_evaluations{50};
   double absolute_tolerance{1e-4};
 };
@@ -119,11 +124,12 @@ class AdaptiveOptimizerAnalytical
 public:
   struct Target
   {
-    std::array<Vec3, 5> pip_cm;
-    std::array<Vec3, 5> dip_cm;
-    std::array<Vec3, 5> tip_cm;
-    std::array<Vec3, 5> tip_direction;
-    std::array<double, 5> tip_mix;
+    std::array<std::array<Vec3, kFingerSegmentCount>, kFingerCount>
+    segment_direction;
+    std::array<Vec3, kFingerCount> tip_cm;
+    std::array<double, kFingerCount> tip_mix;
+    std::array<double, kJointCount> joint_target{};
+    std::array<double, kJointCount> joint_weight{};
   };
 
   AdaptiveOptimizerAnalytical(
@@ -134,6 +140,8 @@ public:
   : limits_(std::move(limits)), config_(config)
   {
     validate_config();
+    lateral_sign_ = hand_type == "left" ? -1.0 : 1.0;
+    apply_anatomical_flexion_limits(hand_type);
     for (std::size_t i = 0; i < neutral_position_.size(); ++i) {
       neutral_position_[i] = clamp_to_joint(limits_, i, 0.0);
     }
@@ -143,10 +151,6 @@ public:
   Target make_target(
     const std::array<Vec3, kLandmarkCount> & normalized_landmarks) const
   {
-    constexpr std::array<std::size_t, 5> pip_ids{{2, 6, 10, 14, 18}};
-    constexpr std::array<std::size_t, 5> dip_ids{{3, 7, 11, 15, 19}};
-    constexpr std::array<std::size_t, 5> tip_ids{{4, 8, 12, 16, 20}};
-
     const double human_palm_length = norm(normalized_landmarks[9] - normalized_landmarks[0]);
     if (!std::isfinite(human_palm_length) || human_palm_length < 1e-6) {
       throw std::runtime_error("invalid normalized palm length");
@@ -154,24 +158,23 @@ public:
     const double scale_m = robot_palm_length_m_ / human_palm_length;
 
     Target target{};
-    for (std::size_t finger = 0; finger < 5; ++finger) {
-      target.pip_cm[finger] =
-        human_to_robot(normalized_landmarks[pip_ids[finger]] - normalized_landmarks[0]) *
-        (100.0 * scale_m);
-      target.dip_cm[finger] =
-        human_to_robot(normalized_landmarks[dip_ids[finger]] - normalized_landmarks[0]) *
-        (100.0 * scale_m);
+    for (std::size_t finger = 0; finger < kFingerCount; ++finger) {
+      const auto & ids = kFingerLandmarks[finger];
       target.tip_cm[finger] =
-        human_to_robot(normalized_landmarks[tip_ids[finger]] - normalized_landmarks[0]) *
+        human_to_robot(normalized_landmarks[ids[3]] - normalized_landmarks[0]) *
         (100.0 * scale_m);
-      target.tip_direction[finger] = normalized(
-        human_to_robot(
-          normalized_landmarks[tip_ids[finger]] -
-          normalized_landmarks[dip_ids[finger]]));
+      for (std::size_t segment = 0; segment < kFingerSegmentCount; ++segment) {
+        target.segment_direction[finger][segment] = normalized(
+          human_to_robot(
+            normalized_landmarks[ids[segment + 1]] -
+            normalized_landmarks[ids[segment]]));
+      }
     }
+    make_special_joint_targets(normalized_landmarks, target);
+    make_special_segment_targets(target);
 
     double thumb_mix = 0.0;
-    for (std::size_t finger = 1; finger < 5; ++finger) {
+    for (std::size_t finger = 1; finger < kFingerCount; ++finger) {
       const double distance_cm = norm(target.tip_cm[0] - target.tip_cm[finger]);
       const double mix = std::clamp(
         (config_.pinch_distance_far_cm - distance_cm) /
@@ -232,54 +235,46 @@ public:
     std::array<double, kJointCount> local_gradient{};
     double loss = 0.0;
 
-    for (std::size_t finger = 0; finger < 5; ++finger) {
+    constexpr double inverse_segment_count =
+      1.0 / static_cast<double>(kFingerSegmentCount);
+    const double segment_weight =
+      config_.direction_weight * config_.full_hand_weight * inverse_segment_count;
+
+    for (std::size_t finger = 0; finger < kFingerCount; ++finger) {
       const FingerState state = forward_kinematics(finger, q);
       const double mix = target.tip_mix[finger];
-      const double full_mix = 1.0 - mix;
 
-      std::array<double, kJointCount> tip_position_gradient{};
-      std::array<double, kJointCount> tip_direction_gradient{};
-      const double tip_position_loss = add_vector_huber(
-          state.tip_cm - target.tip_cm[finger],
-          state.tip_jacobian_cm,
-          config_.huber_delta_cm,
-          tip_position_gradient);
-      const double tip_direction_loss = add_direction_huber(
-          state.tip_cm - state.dip_cm,
-          target.tip_direction[finger],
-          subtract(state.tip_jacobian_cm, state.dip_jacobian_cm),
+      for (std::size_t segment = 0; segment < kFingerSegmentCount; ++segment) {
+        std::array<double, kJointCount> segment_gradient{};
+        const Vec3 robot_segment =
+          state.point_cm[segment + 1] - state.point_cm[segment];
+        const Jacobian segment_jacobian = subtract(
+          state.point_jacobian_cm[segment + 1],
+          state.point_jacobian_cm[segment]);
+        const double segment_loss = add_direction_huber(
+          robot_segment,
+          target.segment_direction[finger][segment],
+          segment_jacobian,
           config_.huber_direction_delta,
-          tip_direction_gradient);
-      loss += mix * (
-        config_.position_weight * tip_position_loss +
-        config_.direction_weight * tip_direction_loss);
-      for (std::size_t i = 0; i < kJointCount; ++i) {
-        local_gradient[i] += mix * (
-          config_.position_weight * tip_position_gradient[i] +
-          config_.direction_weight * tip_direction_gradient[i]);
+          segment_gradient);
+        loss += segment_weight * segment_loss;
+        for (std::size_t i = 0; i < kJointCount; ++i) {
+          local_gradient[i] += segment_weight * segment_gradient[i];
+        }
       }
 
-      std::array<double, kJointCount> full_gradient{};
-      const double full_loss =
-        add_vector_huber(
-          state.pip_cm - target.pip_cm[finger],
-          state.pip_jacobian_cm,
+      if (mix > 0.0) {
+        std::array<double, kJointCount> tip_gradient{};
+        const double tip_loss = add_vector_huber(
+          state.point_cm.back() - target.tip_cm[finger],
+          state.point_jacobian_cm.back(),
           config_.huber_delta_cm,
-          full_gradient) +
-        add_vector_huber(
-          state.dip_cm - target.dip_cm[finger],
-          state.dip_jacobian_cm,
-          config_.huber_delta_cm,
-          full_gradient) +
-        add_vector_huber(
-          state.tip_cm - target.tip_cm[finger],
-          state.tip_jacobian_cm,
-          config_.huber_delta_cm,
-          full_gradient);
-      loss += full_mix * config_.full_hand_weight * full_loss / 3.0;
-      for (std::size_t i = 0; i < kJointCount; ++i) {
-        local_gradient[i] +=
-          full_mix * config_.full_hand_weight * full_gradient[i] / 3.0;
+          tip_gradient);
+        const double tip_weight = mix * config_.position_weight;
+        loss += tip_weight * tip_loss;
+        for (std::size_t i = 0; i < kJointCount; ++i) {
+          local_gradient[i] += tip_weight * tip_gradient[i];
+        }
       }
     }
 
@@ -287,6 +282,10 @@ public:
       const double delta = q[i] - regularization_reference[i];
       loss += config_.norm_delta * delta * delta;
       local_gradient[i] += 2.0 * config_.norm_delta * delta;
+
+      const double joint_delta = q[i] - target.joint_target[i];
+      loss += target.joint_weight[i] * joint_delta * joint_delta;
+      local_gradient[i] += 2.0 * target.joint_weight[i] * joint_delta;
     }
     if (gradient) {
       *gradient = local_gradient;
@@ -310,17 +309,12 @@ private:
   {
     std::array<JointGeometry, 4> joints;
     Vec3 tip_origin;
-    Mat3 tip_rotation;
   };
 
   struct FingerState
   {
-    Vec3 pip_cm;
-    Vec3 dip_cm;
-    Vec3 tip_cm;
-    Jacobian pip_jacobian_cm{};
-    Jacobian dip_jacobian_cm{};
-    Jacobian tip_jacobian_cm{};
+    std::array<Vec3, 4> point_cm;
+    std::array<Jacobian, 4> point_jacobian_cm{};
   };
 
   struct EvaluationContext
@@ -350,9 +344,125 @@ private:
     return value;
   }
 
-  static Vec3 human_to_robot(const Vec3 & value)
+  Vec3 human_to_robot(const Vec3 & value) const
   {
-    return {value.z, value.x, value.y};
+    return
+      robot_lateral_ * value.x +
+      robot_forward_ * value.y -
+      robot_normal_ * value.z;
+  }
+
+  void make_special_joint_targets(
+    const std::array<Vec3, kLandmarkCount> & landmarks,
+    Target & target) const
+  {
+    const Vec3 forward = normalized(landmarks[9] - landmarks[0]);
+    const Vec3 lateral = normalized(landmarks[5] - landmarks[17]);
+    const Vec3 palm_normal = normalized(cross(lateral, forward));
+
+    make_thumb_joint_targets(landmarks, forward, palm_normal, target);
+    make_pinky_joint_targets(landmarks, forward, palm_normal, target);
+  }
+
+  void make_thumb_joint_targets(
+    const std::array<Vec3, kLandmarkCount> & landmarks,
+    const Vec3 & forward,
+    const Vec3 & palm_normal,
+    Target & target) const
+  {
+    const auto & ids = kFingerLandmarks[0];
+    const Vec3 base = normalized(landmarks[ids[0]] - landmarks[0]);
+    const Vec3 proximal = normalized(landmarks[ids[1]] - landmarks[ids[0]]);
+    const double opposition = std::atan2(
+      std::abs(dot(base, palm_normal)),
+      std::max(norm(project_to_plane(base, palm_normal)), 1e-9));
+    const Vec3 proximal_in_palm = normalized_or(
+      project_to_plane(proximal, palm_normal), forward);
+    const double sweep = std::max(
+      0.0, kHalfPi - angle_between(proximal_in_palm, forward));
+
+    target.joint_target[0] = clamp_to_joint(
+      limits_, 0, lateral_sign_ * opposition);
+    target.joint_target[1] = clamp_to_joint(
+      limits_, 1, -lateral_sign_ * sweep);
+    target.joint_target[2] = clamp_to_joint(
+      limits_, 2, lateral_sign_ * joint_flexion(
+        landmarks[ids[0]], landmarks[ids[1]], landmarks[ids[2]]));
+    target.joint_target[3] = clamp_to_joint(
+      limits_, 3, lateral_sign_ * joint_flexion(
+        landmarks[ids[1]], landmarks[ids[2]], landmarks[ids[3]]));
+    std::fill_n(
+      target.joint_weight.begin(), 4, config_.thumb_specialization_weight);
+  }
+
+  void make_pinky_joint_targets(
+    const std::array<Vec3, kLandmarkCount> & landmarks,
+    const Vec3 & forward,
+    const Vec3 & palm_normal,
+    Target & target) const
+  {
+    constexpr std::size_t offset = 16;
+    const auto & ids = kFingerLandmarks[4];
+    const Vec3 base = landmarks[ids[0]] - landmarks[0];
+    const double cup = std::atan2(
+      std::max(0.0, -dot(base, palm_normal)),
+      std::max(norm(project_to_plane(base, palm_normal)), 1e-9));
+    const Vec3 proximal = normalized(landmarks[ids[1]] - landmarks[ids[0]]);
+    const Vec3 proximal_in_palm = normalized_or(
+      project_to_plane(proximal, palm_normal), forward);
+    const double spread = std::atan2(
+      dot(palm_normal, cross(forward, proximal_in_palm)),
+      dot(forward, proximal_in_palm));
+
+    target.joint_target[offset] = clamp_to_joint(
+      limits_, offset, lateral_sign_ * cup);
+    target.joint_target[offset + 1] = clamp_to_joint(
+      limits_, offset + 1, lateral_sign_ * spread);
+    target.joint_target[offset + 2] = clamp_to_joint(
+      limits_, offset + 2, joint_flexion(
+        landmarks[ids[0]], landmarks[ids[1]], landmarks[ids[2]]));
+    target.joint_target[offset + 3] = clamp_to_joint(
+      limits_, offset + 3, joint_flexion(
+        landmarks[ids[1]], landmarks[ids[2]], landmarks[ids[3]]));
+    std::fill_n(
+      target.joint_weight.begin() + offset, 4,
+      config_.pinky_specialization_weight);
+  }
+
+  void make_special_segment_targets(Target & target) const
+  {
+    std::array<double, kJointCount> q{};
+    for (const std::size_t finger : {std::size_t{0}, std::size_t{4}}) {
+      const std::size_t offset = finger * 4;
+      std::copy_n(
+        target.joint_target.begin() + offset, 4, q.begin() + offset);
+      const FingerState state = forward_kinematics(finger, q);
+      for (std::size_t segment = 0; segment < kFingerSegmentCount; ++segment) {
+        target.segment_direction[finger][segment] = normalized(
+          state.point_cm[segment + 1] - state.point_cm[segment]);
+      }
+    }
+  }
+
+  void apply_anatomical_flexion_limits(const std::string & hand_type)
+  {
+    for (std::size_t finger = 0; finger < kFingerCount; ++finger) {
+      const bool negative_flexion = hand_type == "left" && finger == 0;
+      for (std::size_t joint = 2; joint < 4; ++joint) {
+        const std::size_t index = finger * 4 + joint;
+        if (negative_flexion) {
+          limits_.upper[index] = std::min(
+            limits_.upper[index], config_.maximum_hyperextension);
+        } else {
+          limits_.lower[index] = std::max(
+            limits_.lower[index], -config_.maximum_hyperextension);
+        }
+        if (limits_.lower[index] > limits_.upper[index]) {
+          throw std::invalid_argument(
+                  "anatomical flexion limit conflicts with URDF joint limits");
+        }
+      }
+    }
   }
 
   static Jacobian subtract(const Jacobian & left, const Jacobian & right)
@@ -362,6 +472,12 @@ private:
       result[i] = left[i] - right[i];
     }
     return result;
+  }
+
+  static Vec3 normalized_or(const Vec3 & value, const Vec3 & fallback)
+  {
+    const double length = norm(value);
+    return length < 1e-9 ? fallback : value * (1.0 / length);
   }
 
   static double huber(const double residual_norm, const double delta)
@@ -424,8 +540,6 @@ private:
     Mat3 rotation{};
     std::array<Vec3, 4> joint_positions{};
     std::array<Vec3, 4> joint_axes{};
-    Vec3 pip;
-    Vec3 dip;
 
     for (std::size_t joint = 0; joint < 4; ++joint) {
       position = position + rotation * geometry.joints[joint].origin;
@@ -433,29 +547,25 @@ private:
       joint_positions[joint] = position;
       joint_axes[joint] = rotation * geometry.joints[joint].axis;
       rotation = rotation * rotation_matrix(geometry.joints[joint].axis, q[q_offset + joint]);
-      if (joint == 2) {
-        pip = position;
-      } else if (joint == 3) {
-        dip = position;
-      }
     }
     position = position + rotation * geometry.tip_origin;
-    const Vec3 tip = position;
 
     FingerState state;
-    state.pip_cm = pip * 100.0;
-    state.dip_cm = dip * 100.0;
-    state.tip_cm = tip * 100.0;
-    for (std::size_t joint = 0; joint < 4; ++joint) {
-      const std::size_t index = q_offset + joint;
-      if (joint <= 2) {
-        state.pip_jacobian_cm[index] =
-          cross(joint_axes[joint], pip - joint_positions[joint]) * 100.0;
+    const std::array<Vec3, 4> points_m{{
+      joint_positions[1],
+      joint_positions[2],
+      joint_positions[3],
+      position
+    }};
+    for (std::size_t point = 0; point < points_m.size(); ++point) {
+      state.point_cm[point] = points_m[point] * 100.0;
+      const std::size_t active_joint_count =
+        point < kFingerSegmentCount ? point + 2 : 4;
+      for (std::size_t joint = 0; joint < active_joint_count; ++joint) {
+        const std::size_t index = q_offset + joint;
+        state.point_jacobian_cm[point][index] =
+          cross(joint_axes[joint], points_m[point] - joint_positions[joint]) * 100.0;
       }
-      state.dip_jacobian_cm[index] =
-        cross(joint_axes[joint], dip - joint_positions[joint]) * 100.0;
-      state.tip_jacobian_cm[index] =
-        cross(joint_axes[joint], tip - joint_positions[joint]) * 100.0;
     }
     return state;
   }
@@ -477,8 +587,14 @@ private:
       config_.position_weight < 0.0 ||
       config_.direction_weight < 0.0 ||
       config_.full_hand_weight < 0.0 ||
+      !std::isfinite(config_.thumb_specialization_weight) ||
+      config_.thumb_specialization_weight < 0.0 ||
+      !std::isfinite(config_.pinky_specialization_weight) ||
+      config_.pinky_specialization_weight < 0.0 ||
       config_.maximum_tip_mix < 0.0 ||
-      config_.maximum_tip_mix > 1.0)
+      config_.maximum_tip_mix > 1.0 ||
+      !std::isfinite(config_.maximum_hyperextension) ||
+      config_.maximum_hyperextension < 0.0)
     {
       throw std::invalid_argument("adaptive optimizer weights and deltas are invalid");
     }
@@ -496,7 +612,7 @@ private:
       throw std::runtime_error("failed to read URDF kinematics: " + urdf_path);
     }
     const std::string prefix = hand_type == "left" ? "lj_dg_" : "rj_dg_";
-    for (std::size_t finger = 0; finger < 5; ++finger) {
+    for (std::size_t finger = 0; finger < kFingerCount; ++finger) {
       for (std::size_t joint = 0; joint < 4; ++joint) {
         const std::string name =
           prefix + std::to_string(finger + 1) + "_" + std::to_string(joint + 1);
@@ -518,20 +634,17 @@ private:
       }
       fingers_[finger].tip_origin =
         to_vec3(tip_joint->parent_to_joint_origin_transform.position);
-      fingers_[finger].tip_rotation =
-        rotation_matrix(tip_joint->parent_to_joint_origin_transform.rotation);
     }
 
-    const FingerGeometry & middle = fingers_[2];
-    Vec3 middle_mcp;
-    Mat3 middle_rotation;
-    for (std::size_t joint = 0; joint < 2; ++joint) {
-      middle_mcp =
-        middle_mcp + middle_rotation * middle.joints[joint].origin;
-      middle_rotation =
-        middle_rotation * middle.joints[joint].origin_rotation;
-    }
-    robot_palm_length_m_ = norm(middle_mcp);
+    std::array<double, kJointCount> neutral{};
+    const FingerState index = forward_kinematics(1, neutral);
+    const FingerState middle = forward_kinematics(2, neutral);
+    const FingerState pinky = forward_kinematics(4, neutral);
+    robot_forward_ = normalized(middle.point_cm[0]);
+    robot_lateral_ = normalized(project_to_plane(
+      index.point_cm[0] - pinky.point_cm[0], robot_forward_));
+    robot_normal_ = normalized(cross(robot_lateral_, robot_forward_));
+    robot_palm_length_m_ = norm(middle.point_cm[0]) * 0.01;
     if (robot_palm_length_m_ < 1e-4) {
       throw std::runtime_error("invalid robot palm scale in URDF");
     }
@@ -539,8 +652,12 @@ private:
 
   JointLimits limits_;
   AdaptiveOptimizerConfig config_;
-  std::array<FingerGeometry, 5> fingers_{};
+  std::array<FingerGeometry, kFingerCount> fingers_{};
   double robot_palm_length_m_{0.0};
+  Vec3 robot_lateral_{};
+  Vec3 robot_forward_{};
+  Vec3 robot_normal_{};
+  double lateral_sign_{1.0};
   bool has_previous_{false};
   std::array<double, kJointCount> neutral_position_{};
   std::array<double, kJointCount> previous_{};

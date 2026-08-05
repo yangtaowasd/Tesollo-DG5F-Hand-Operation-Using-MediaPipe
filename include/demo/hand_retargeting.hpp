@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <string>
 #include <stdexcept>
 #include <utility>
 
@@ -15,8 +16,19 @@ namespace demo
 
 constexpr std::size_t kLandmarkCount = 21;
 constexpr std::size_t kJointCount = 20;
+constexpr std::size_t kFingerCount = 5;
+constexpr std::size_t kFingerSegmentCount = 3;
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kHalfPi = kPi / 2.0;
+constexpr double kMinimumBoneToPalmRatio = 0.005;
+constexpr double kMaximumBoneToPalmRatio = 1.5;
+constexpr std::array<std::array<std::size_t, 4>, kFingerCount> kFingerLandmarks{{
+  {{1, 2, 3, 4}},
+  {{5, 6, 7, 8}},
+  {{9, 10, 11, 12}},
+  {{13, 14, 15, 16}},
+  {{17, 18, 19, 20}}
+}};
 
 struct Vec3
 {
@@ -96,26 +108,32 @@ inline double joint_flexion(const Vec3 & proximal, const Vec3 & joint, const Vec
 inline void validate_hand_landmarks(
   const std::array<Vec3, kLandmarkCount> & landmarks)
 {
-  constexpr std::array<std::array<std::size_t, 2>, 20> bones{{
-    {{0, 1}}, {{1, 2}}, {{2, 3}}, {{3, 4}},
-    {{0, 5}}, {{5, 6}}, {{6, 7}}, {{7, 8}},
-    {{0, 9}}, {{9, 10}}, {{10, 11}}, {{11, 12}},
-    {{0, 13}}, {{13, 14}}, {{14, 15}}, {{15, 16}},
-    {{0, 17}}, {{17, 18}}, {{18, 19}}, {{19, 20}}
-  }};
-
-  const double palm_scale = norm(landmarks[9] - landmarks[0]);
+  const double palm_scale = std::max(
+    norm(landmarks[9] - landmarks[0]),
+    norm(landmarks[5] - landmarks[17]));
   if (!std::isfinite(palm_scale) || palm_scale < 1e-6) {
     throw std::runtime_error("invalid palm scale");
   }
 
-  for (const auto & bone : bones) {
-    const double length = norm(landmarks[bone[1]] - landmarks[bone[0]]);
-    const double relative_length = length / palm_scale;
-    if (!std::isfinite(relative_length) ||
-      relative_length < 0.02 || relative_length > 1.5)
-    {
-      throw std::runtime_error("invalid MediaPipe bone length");
+  for (const auto & finger : kFingerLandmarks) {
+    const std::array<std::array<std::size_t, 2>, 4> bones{{
+      {{0, finger[0]}},
+      {{finger[0], finger[1]}},
+      {{finger[1], finger[2]}},
+      {{finger[2], finger[3]}}
+    }};
+    for (const auto & bone : bones) {
+      const double length = norm(landmarks[bone[1]] - landmarks[bone[0]]);
+      const double relative_length = length / palm_scale;
+      if (!std::isfinite(relative_length) ||
+        relative_length < kMinimumBoneToPalmRatio ||
+        relative_length > kMaximumBoneToPalmRatio)
+      {
+        throw std::runtime_error(
+          "invalid MediaPipe bone " + std::to_string(bone[0]) + "->" +
+          std::to_string(bone[1]) + " ratio=" +
+          std::to_string(relative_length));
+      }
     }
   }
 }
@@ -124,33 +142,36 @@ inline std::array<Vec3, kLandmarkCount> normalize_single_camera_landmarks(
   const std::array<Vec3, kLandmarkCount> & image_landmarks,
   const double relative_depth_scale)
 {
-  const Vec3 image_forward_raw{
-    image_landmarks[9].x - image_landmarks[0].x,
-    image_landmarks[9].y - image_landmarks[0].y,
-    0.0
-  };
-  const double palm_scale = norm(image_forward_raw);
-  if (!std::isfinite(palm_scale) || palm_scale < 1e-4) {
+  const auto camera_vector =
+    [relative_depth_scale](const Vec3 & value) -> Vec3 {
+      return {value.x, value.y, value.z * relative_depth_scale};
+    };
+  const Vec3 image_forward_raw = camera_vector(
+    image_landmarks[9] - image_landmarks[0]);
+  const Vec3 lateral_raw = camera_vector(
+    image_landmarks[5] - image_landmarks[17]);
+  const double palm_length = norm(image_forward_raw);
+  const double palm_width = norm(lateral_raw);
+  const double palm_scale = std::max(palm_length, palm_width);
+  if (!std::isfinite(palm_scale) ||
+    palm_length < 1e-4 || palm_width < 1e-4)
+  {
     throw std::runtime_error("hand is too small or palm landmarks are invalid");
   }
 
   const Vec3 image_forward = normalized(image_forward_raw);
-  const Vec3 lateral_raw{
-    image_landmarks[5].x - image_landmarks[17].x,
-    image_landmarks[5].y - image_landmarks[17].y,
-    0.0
-  };
   const Vec3 image_lateral = normalized(
     lateral_raw - image_forward * dot(lateral_raw, image_forward));
+  const Vec3 image_normal = normalized(cross(image_lateral, image_forward));
 
   std::array<Vec3, kLandmarkCount> normalized_landmarks;
   for (std::size_t i = 0; i < image_landmarks.size(); ++i) {
-    const Vec3 delta = image_landmarks[i] - image_landmarks[0];
+    const Vec3 delta = camera_vector(
+      image_landmarks[i] - image_landmarks[0]);
     normalized_landmarks[i] = {
       dot(delta, image_lateral) / palm_scale,
       dot(delta, image_forward) / palm_scale,
-      (image_landmarks[i].z - image_landmarks[0].z) *
-      relative_depth_scale / palm_scale
+      dot(delta, image_normal) / palm_scale
     };
   }
   validate_hand_landmarks(normalized_landmarks);
@@ -264,16 +285,9 @@ public:
 
     calculate_thumb(landmarks, forward, palm_normal, target);
 
-    constexpr std::array<std::array<std::size_t, 4>, 4> fingers{{
-      {{5, 6, 7, 8}},
-      {{9, 10, 11, 12}},
-      {{13, 14, 15, 16}},
-      {{17, 18, 19, 20}}
-    }};
-
-    for (std::size_t finger = 0; finger < fingers.size(); ++finger) {
-      const auto & ids = fingers[finger];
-      const std::size_t output = (finger + 1) * 4;
+    for (std::size_t finger = 1; finger < kFingerLandmarks.size(); ++finger) {
+      const auto & ids = kFingerLandmarks[finger];
+      const std::size_t output = finger * 4;
 
       const Vec3 proximal = normalized(landmarks[ids[1]] - landmarks[ids[0]]);
       const Vec3 proximal_in_palm = normalized(project_to_plane(proximal, palm_normal));
@@ -285,7 +299,8 @@ public:
         std::abs(dot(proximal, palm_normal)),
         std::max(norm(project_to_plane(proximal, palm_normal)), 1e-9));
 
-      target[output] = clamp_joint(output, abduction_gain_ * abduction);
+      target[output] = clamp_to_joint(
+        limits_, output, abduction_gain_ * abduction);
       target[output + 1] = map_flexion(output + 1, mcp_flexion);
       target[output + 2] = map_flexion(
         output + 2,
@@ -296,7 +311,8 @@ public:
     }
 
     for (std::size_t i = 0; i < target.size(); ++i) {
-      target[i] = clamp_joint(i, filters_[i].filter(target[i], timestamp_seconds));
+      target[i] = clamp_to_joint(
+        limits_, i, filters_[i].filter(target[i], timestamp_seconds));
     }
     return target;
   }
@@ -319,8 +335,9 @@ private:
     const Vec3 & palm_normal,
     std::array<double, kJointCount> & target) const
   {
-    const Vec3 thumb_base = normalized(p[1] - p[0]);
-    const Vec3 thumb_proximal = normalized(p[2] - p[1]);
+    const auto & thumb = kFingerLandmarks[0];
+    const Vec3 thumb_base = normalized(p[thumb[0]] - p[0]);
+    const Vec3 thumb_proximal = normalized(p[thumb[1]] - p[thumb[0]]);
     const double opposition = std::atan2(
       std::abs(dot(thumb_base, palm_normal)),
       std::max(norm(project_to_plane(thumb_base, palm_normal)), 1e-9));
@@ -331,8 +348,10 @@ private:
 
     target[0] = map_flexion(0, opposition);
     target[1] = map_flexion(1, sweep_flexion);
-    target[2] = map_flexion(2, joint_flexion(p[1], p[2], p[3]));
-    target[3] = map_flexion(3, joint_flexion(p[2], p[3], p[4]));
+    target[2] = map_flexion(
+      2, joint_flexion(p[thumb[0]], p[thumb[1]], p[thumb[2]]));
+    target[3] = map_flexion(
+      3, joint_flexion(p[thumb[1]], p[thumb[2]], p[thumb[3]]));
   }
 
   double map_flexion(const std::size_t index, const double human_angle) const
@@ -341,12 +360,7 @@ private:
     const double lower = limits_.lower[index];
     const double upper = limits_.upper[index];
     const double closing_limit = std::abs(upper) >= std::abs(lower) ? upper : lower;
-    return clamp_joint(index, ratio * closing_limit);
-  }
-
-  double clamp_joint(const std::size_t index, const double value) const
-  {
-    return clamp_to_joint(limits_, index, value);
+    return clamp_to_joint(limits_, index, ratio * closing_limit);
   }
 
   JointLimits limits_;

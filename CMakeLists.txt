@@ -68,6 +68,14 @@ install(TARGETS
 
 install(PROGRAMS
   src/mediapipe_node.py
+  src/dg5f_gazebo_bridge.py
+  src/dg5f_gazebo_demo.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(FILES
+  src/hand_tracking_filters.py
+  src/hand_tracking_visualizer.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -91,8 +99,39 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}/urdf
 )
 
+install(DIRECTORY
+  config/
+  DESTINATION share/${PROJECT_NAME}/config
+)
+
+install(DIRECTORY
+  meshes/
+  DESTINATION share/${PROJECT_NAME}/meshes
+)
+
+install(DIRECTORY
+  third_party/
+  DESTINATION share/${PROJECT_NAME}/third_party
+)
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+  add_test(
+    NAME test_hand_tracking_filters
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_hand_tracking_filters.py
+  )
+  add_test(
+    NAME test_gazebo_bridge
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gazebo_bridge.py
+  )
+  set_tests_properties(
+    test_hand_tracking_filters
+    test_gazebo_bridge
+    PROPERTIES ENVIRONMENT
+      "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/src:$ENV{PYTHONPATH}"
+  )
 
   ament_add_gtest(test_hand_retargeting
     test/test_hand_retargeting.cpp
@@ -109,6 +148,7 @@ if(BUILD_TESTING)
   )
   target_compile_definitions(test_hand_retargeting PRIVATE
     DEMO_TEST_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/urdf/dg5f_right.urdf"
+    DEMO_TEST_LEFT_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/urdf/dg5f_left.urdf"
   )
 endif()
 

@@ -25,7 +25,7 @@ mediapipe_node.py
       x20, y20, z20]
 
 4. 使用 MediaPipe 自带 drawing_utils.draw_landmarks()
-   画出手部关键点和骨架，然后发布：
+   画出手部关键点、骨架和掌心坐标系，然后发布：
      /mediapipe/debug_image
 """
 
@@ -39,13 +39,6 @@ import mediapipe as mp
 
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
-from mediapipe.framework.formats import landmark_pb2
-
-# 你刚才说的这几个，用在画图部分
-from mediapipe.python.solutions import drawing_styles
-from mediapipe.python.solutions import drawing_utils as mp_drawing
-from mediapipe.python.solutions import hands as mp_hands
-
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -54,6 +47,47 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray, MultiArrayDimension
 from cv_bridge import CvBridge
 from ament_index_python.packages import get_package_share_directory
+
+from hand_tracking_filters import (
+    AdaptiveLandmarkSmoother,
+    landmarks_to_numpy,
+    select_left_and_right_hands,
+)
+from hand_tracking_visualizer import HandTrackingVisualizer
+
+
+PARAMETER_DEFAULTS = {
+    'use_camera_topic': False,
+    'camera_id': 0,
+    'camera_width': 640,
+    'camera_height': 480,
+    'camera_fps': 30.0,
+    'image_topic': '/camera/image_raw',
+    'world_landmark_topic': '/hand_world_landmarks',
+    'image_landmark_topic': '/hand_image_landmarks',
+    'left_world_landmark_topic': '/left_hand_world_landmarks',
+    'left_image_landmark_topic': '/left_hand_image_landmarks',
+    'right_world_landmark_topic': '/right_hand_world_landmarks',
+    'right_image_landmark_topic': '/right_hand_image_landmarks',
+    'landmark_topic': '/hand_landmarks',
+    'debug_image_topic': '/mediapipe/debug_image',
+    'show_gui': True,
+    'num_hands': 2,
+    'min_hand_detection_confidence': 0.5,
+    'min_hand_presence_confidence': 0.5,
+    'min_tracking_confidence': 0.5,
+    'enable_landmark_smoothing': True,
+    'landmark_smoothing_alpha': 0.45,
+    'fast_motion_threshold': 0.12,
+    'smoothing_reset_missed_frames': 5,
+    'occlusion_threshold': 0.45,
+    'occlusion_distance_ratio': 0.08,
+    'max_finger_jump_ratio': 0.16,
+    'max_bone_length_change': 0.35,
+    'maximum_occlusion_frames': 8,
+    'draw_palm_coordinate_system': True,
+    'palm_axis_scale': 0.65,
+}
 
 
 def parameter_to_bool(value):
@@ -67,68 +101,69 @@ def parameter_to_bool(value):
 class MediaPipeNode(Node):
     def __init__(self):
         super().__init__('mediapipe_node')
-
-        # ============================================================
-        # 参数声明
-        # ============================================================
-        self.declare_parameter('use_camera_topic', False)
-        self.declare_parameter('camera_id', 0)
-        self.declare_parameter('camera_width', 640)
-        self.declare_parameter('camera_height', 480)
-        self.declare_parameter('camera_fps', 30.0)
-        self.declare_parameter('image_topic', '/camera/image_raw')
-
-        # 正式输出：world 坐标
-        self.declare_parameter('world_landmark_topic', '/hand_world_landmarks')
-        self.declare_parameter('image_landmark_topic', '/hand_image_landmarks')
-
-        # 兼容你之前 position_to_angles 用的 /hand_landmarks
-        # 注意：这里也输出 world 坐标，不是 image 坐标
-        self.declare_parameter('landmark_topic', '/hand_landmarks')
-
-        # 画完关键点后的图像
-        self.declare_parameter('debug_image_topic', '/mediapipe/debug_image')
-
-        # 是否弹出 OpenCV 预览窗口
-        self.declare_parameter('show_gui', True)
+        self.shutting_down = threading.Event()
 
         default_model_path = os.path.join(
             get_package_share_directory('demo'),
             'models',
             'hand_landmarker.task'
         )
+        for name, default in PARAMETER_DEFAULTS.items():
+            self.declare_parameter(name, default)
         self.declare_parameter('model_path', default_model_path)
 
-        # MediaPipe 参数
-        self.declare_parameter('num_hands', 1)
-        self.declare_parameter('min_hand_detection_confidence', 0.5)
-        self.declare_parameter('min_hand_presence_confidence', 0.5)
-        self.declare_parameter('min_tracking_confidence', 0.5)
+        self.use_camera_topic = parameter_to_bool(self.parameter('use_camera_topic'))
+        self.camera_id = int(self.parameter('camera_id'))
+        self.camera_width = int(self.parameter('camera_width'))
+        self.camera_height = int(self.parameter('camera_height'))
+        self.camera_fps = float(self.parameter('camera_fps'))
+        self.image_topic = self.parameter('image_topic')
+        self.world_landmark_topic = self.parameter('world_landmark_topic')
+        self.image_landmark_topic = self.parameter('image_landmark_topic')
+        self.hand_topics = {
+            'Left': (
+                self.parameter('left_world_landmark_topic'),
+                self.parameter('left_image_landmark_topic')
+            ),
+            'Right': (
+                self.parameter('right_world_landmark_topic'),
+                self.parameter('right_image_landmark_topic')
+            )
+        }
+        self.landmark_topic = self.parameter('landmark_topic')
+        self.debug_image_topic = self.parameter('debug_image_topic')
+        self.show_gui = parameter_to_bool(self.parameter('show_gui'))
+        self.model_path = self.parameter('model_path')
 
-        self.use_camera_topic = parameter_to_bool(
-            self.get_parameter('use_camera_topic').value
-        )
-        self.camera_id = int(self.get_parameter('camera_id').value)
-        self.camera_width = int(self.get_parameter('camera_width').value)
-        self.camera_height = int(self.get_parameter('camera_height').value)
-        self.camera_fps = float(self.get_parameter('camera_fps').value)
-        self.image_topic = self.get_parameter('image_topic').value
-        self.world_landmark_topic = self.get_parameter('world_landmark_topic').value
-        self.image_landmark_topic = self.get_parameter('image_landmark_topic').value
-        self.landmark_topic = self.get_parameter('landmark_topic').value
-        self.debug_image_topic = self.get_parameter('debug_image_topic').value
-        self.show_gui = parameter_to_bool(self.get_parameter('show_gui').value)
-        self.model_path = self.get_parameter('model_path').value
-
-        self.num_hands = int(self.get_parameter('num_hands').value)
+        self.num_hands = int(self.parameter('num_hands'))
         self.min_hand_detection_confidence = float(
-            self.get_parameter('min_hand_detection_confidence').value
+            self.parameter('min_hand_detection_confidence')
         )
         self.min_hand_presence_confidence = float(
-            self.get_parameter('min_hand_presence_confidence').value
+            self.parameter('min_hand_presence_confidence')
         )
         self.min_tracking_confidence = float(
-            self.get_parameter('min_tracking_confidence').value
+            self.parameter('min_tracking_confidence')
+        )
+        self.enable_landmark_smoothing = parameter_to_bool(
+            self.parameter('enable_landmark_smoothing')
+        )
+        self.draw_palm_coordinate_system = parameter_to_bool(
+            self.parameter('draw_palm_coordinate_system')
+        )
+        self.visualizer = HandTrackingVisualizer(
+            self.draw_palm_coordinate_system,
+            self.parameter('palm_axis_scale')
+        )
+        self.landmark_smoother = AdaptiveLandmarkSmoother(
+            self.parameter('landmark_smoothing_alpha'),
+            self.parameter('fast_motion_threshold'),
+            self.parameter('smoothing_reset_missed_frames'),
+            self.parameter('occlusion_threshold'),
+            self.parameter('occlusion_distance_ratio'),
+            self.parameter('max_finger_jump_ratio'),
+            self.parameter('max_bone_length_change'),
+            self.parameter('maximum_occlusion_frames')
         )
 
         if not self.model_path:
@@ -171,6 +206,14 @@ class MediaPipeNode(Node):
             self.image_landmark_topic,
             10
         )
+
+        self.hand_publishers = {
+            name: tuple(
+                self.create_publisher(Float32MultiArray, topic, 10)
+                for topic in topics
+            )
+            for name, topics in self.hand_topics.items()
+        }
 
         self.compat_landmark_pub = self.create_publisher(
             Float32MultiArray,
@@ -254,6 +297,10 @@ class MediaPipeNode(Node):
         self.get_logger().info(f'image_topic          : {self.image_topic}')
         self.get_logger().info(f'world_landmark_topic : {self.world_landmark_topic}')
         self.get_logger().info(f'image_landmark_topic : {self.image_landmark_topic}')
+        for name, topics in self.hand_topics.items():
+            self.get_logger().info(
+                f'{name.lower()} hand topics     : {topics[0]}, {topics[1]}'
+            )
         self.get_logger().info(f'landmark_topic       : {self.landmark_topic}')
         self.get_logger().info(f'debug_image_topic    : {self.debug_image_topic}')
         self.get_logger().info(f'use_camera_topic     : {self.use_camera_topic}')
@@ -263,9 +310,18 @@ class MediaPipeNode(Node):
             self.get_logger().info(f'camera_id            : {self.camera_id}')
         self.get_logger().info(f'model_path           : {self.model_path}')
         self.get_logger().info(f'num_hands            : {self.num_hands}')
+        self.get_logger().info(
+            f'landmark_smoothing   : {self.enable_landmark_smoothing}'
+        )
+        self.get_logger().info(
+            f'draw_palm_axes       : {self.draw_palm_coordinate_system}'
+        )
         self.get_logger().info(f'show_gui             : {self.show_gui}')
         self.get_logger().info('MediaPipe mode       : LIVE_STREAM')
         self.get_logger().info('============================================')
+
+    def parameter(self, name):
+        return self.get_parameter(name).value
 
     def image_callback(self, msg: Image):
         """
@@ -275,6 +331,9 @@ class MediaPipeNode(Node):
         LIVE_STREAM 模式下，调用 detect_async() 后，
         结果会从 mediapipe_result_callback() 回来。
         """
+
+        if self.shutting_down.is_set() or not rclpy.ok():
+            return
 
         try:
             self.received_image_count += 1
@@ -287,7 +346,8 @@ class MediaPipeNode(Node):
             self.process_bgr_image(bgr_image, msg.header)
 
         except Exception as e:
-            self.get_logger().error(f'image_callback error: {e}')
+            if not self.shutting_down.is_set() and rclpy.ok():
+                self.get_logger().error(f'image_callback error: {e}')
 
     def start_camera_capture(self):
         self.cap = cv2.VideoCapture(self.camera_id)
@@ -306,6 +366,9 @@ class MediaPipeNode(Node):
         )
 
     def capture_camera_frame(self):
+        if self.shutting_down.is_set() or not rclpy.ok():
+            return
+
         try:
             ok, bgr_image = self.cap.read()
             if not ok or bgr_image is None:
@@ -320,9 +383,13 @@ class MediaPipeNode(Node):
             self.process_bgr_image(bgr_image, None)
 
         except Exception as e:
-            self.get_logger().error(f'capture_camera_frame error: {e}')
+            if not self.shutting_down.is_set() and rclpy.ok():
+                self.get_logger().error(f'capture_camera_frame error: {e}')
 
     def process_bgr_image(self, bgr_image, header):
+        if self.shutting_down.is_set() or not rclpy.ok():
+            return
+
         try:
             # OpenCV BGR -> MediaPipe RGB
             rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
@@ -363,7 +430,8 @@ class MediaPipeNode(Node):
             self.landmarker.detect_async(mp_image, timestamp_ms)
 
         except Exception as e:
-            self.get_logger().error(f'process_bgr_image error: {e}')
+            if not self.shutting_down.is_set() and rclpy.ok():
+                self.get_logger().error(f'process_bgr_image error: {e}')
 
     def check_image_input(self):
         if self.received_image_count > 0:
@@ -389,27 +457,60 @@ class MediaPipeNode(Node):
             world 坐标，用来发给后面的角度转换节点。
         """
 
+        if self.shutting_down.is_set() or not rclpy.ok():
+            return
+
         try:
             with self.header_lock:
                 header = self.header_buffer.pop(timestamp_ms, None)
 
             # 没检测到手
             if not result.hand_landmarks or not result.hand_world_landmarks:
-                self.publish_debug_image_without_landmarks(output_image, header)
+                self.publish_missing_hand_frame(output_image, header)
+                return
+
+            hands = select_left_and_right_hands(
+                result.hand_landmarks,
+                result.hand_world_landmarks,
+                result.handedness
+            )
+            if not hands:
+                self.publish_missing_hand_frame(output_image, header)
+                return
+
+            image_landmarks = [hand.image_landmarks for hand in hands]
+            world_landmarks = [hand.world_landmarks for hand in hands]
+
+            if self.enable_landmark_smoothing:
+                image_landmarks, world_landmarks = self.landmark_smoother.filter(
+                    image_landmarks,
+                    world_landmarks
+                )
+
+            if self.shutting_down.is_set() or not rclpy.ok():
                 return
 
             # ========================================================
             # 1. 发布 world 坐标
             # ========================================================
             world_msg = self.make_landmark_msg(
-                result.hand_world_landmarks
+                world_landmarks
             )
             image_msg = self.make_landmark_msg(
-                result.hand_landmarks
+                image_landmarks
             )
 
             self.world_pub.publish(world_msg)
             self.image_landmark_pub.publish(image_msg)
+
+            for hand_index, hand in enumerate(hands):
+                publishers = self.hand_publishers[hand.name]
+                publishers[0].publish(self.make_landmark_msg(
+                    [world_landmarks[hand_index]]
+                ))
+                publishers[1].publish(self.make_landmark_msg(
+                    [image_landmarks[hand_index]]
+                ))
 
             # 兼容旧程序：
             # /hand_landmarks 也发同样的 world 坐标
@@ -418,26 +519,19 @@ class MediaPipeNode(Node):
             # ========================================================
             # 2. 用 MediaPipe 自带 draw 画点
             # ========================================================
-            annotated_bgr = self.draw_mediapipe_landmarks(
+            annotated_bgr = self.visualizer.draw(
                 output_image,
-                result.hand_landmarks
+                image_landmarks,
+                [hand.categories for hand in hands],
+                self.landmark_smoother.occlusion_percentages,
+                self.landmark_smoother.protected_fingers
             )
 
-            debug_msg = self.bridge.cv2_to_imgmsg(
-                annotated_bgr,
-                encoding='bgr8'
-            )
-
-            if header is not None:
-                debug_msg.header = header
-            else:
-                debug_msg.header.stamp = self.get_clock().now().to_msg()
-
-            self.debug_image_pub.publish(debug_msg)
-            self.show_debug_image(annotated_bgr)
+            self.publish_debug_image(annotated_bgr, header)
 
         except Exception as e:
-            self.get_logger().error(f'mediapipe_result_callback error: {e}')
+            if not self.shutting_down.is_set() and rclpy.ok():
+                self.get_logger().error(f'mediapipe_result_callback error: {e}')
 
     def make_landmark_msg(self, hand_landmarks) -> Float32MultiArray:
         """
@@ -483,62 +577,32 @@ class MediaPipeNode(Node):
         data = []
 
         for one_hand in hand_landmarks:
-            for lm in one_hand:
-                data.append(float(lm.x))
-                data.append(float(lm.y))
-                data.append(float(lm.z))
+            landmark_array = landmarks_to_numpy(one_hand)
+            data.extend(landmark_array.reshape(-1).astype(float).tolist())
 
         msg.data = data
         return msg
 
-    def draw_mediapipe_landmarks(self, output_image: mp.Image, hand_landmarks):
-
-        rgb_image = output_image.numpy_view().copy()
-
-        for one_hand_landmarks in hand_landmarks:
-            landmark_list_proto = landmark_pb2.NormalizedLandmarkList()
-
-            landmark_list_proto.landmark.extend([
-                landmark_pb2.NormalizedLandmark(
-                    x=float(lm.x),
-                    y=float(lm.y),
-                    z=float(lm.z)
-                )
-                for lm in one_hand_landmarks
-            ])
-
-            mp_drawing.draw_landmarks(
-                rgb_image,
-                landmark_list_proto,
-                mp_hands.HAND_CONNECTIONS,
-                drawing_styles.get_default_hand_landmarks_style(),
-                drawing_styles.get_default_hand_connections_style()
-            )
-
-        bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
-        return bgr_image
-
-    def publish_debug_image_without_landmarks(self, output_image: mp.Image, header):
-        """
-        没检测到手时，仍然发布原图。
-        这样你可以通过 rqt_image_view 确认摄像头画面正常。
-        """
-
+    def publish_missing_hand_frame(self, output_image: mp.Image, header):
+        """Publish the original frame and advance the smoother miss count."""
+        self.landmark_smoother.mark_missed()
         rgb_image = output_image.numpy_view().copy()
         bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+        self.publish_debug_image(bgr_image, header)
 
-        debug_msg = self.bridge.cv2_to_imgmsg(
-            bgr_image,
-            encoding='bgr8'
-        )
+    def publish_debug_image(self, image, header):
+        """Publish one BGR debug frame and forward it to the optional GUI."""
+        if self.shutting_down.is_set() or not rclpy.ok():
+            return
 
+        debug_msg = self.bridge.cv2_to_imgmsg(image, encoding='bgr8')
         if header is not None:
             debug_msg.header = header
         else:
             debug_msg.header.stamp = self.get_clock().now().to_msg()
 
         self.debug_image_pub.publish(debug_msg)
-        self.show_debug_image(bgr_image)
+        self.show_debug_image(image)
 
     def show_debug_image(self, bgr_image):
         if not self.gui_available:
@@ -601,6 +665,12 @@ class MediaPipeNode(Node):
         节点关闭时释放 MediaPipe。
         """
 
+        self.shutting_down.set()
+
+        for timer in (self.capture_timer, self.image_status_timer, self.gui_timer):
+            if timer is not None:
+                timer.cancel()
+
         try:
             if hasattr(self, 'landmarker') and self.landmarker is not None:
                 self.landmarker.close()
@@ -633,7 +703,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
