@@ -14,8 +14,10 @@ find_package(ament_index_cpp REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(urdf REQUIRED)
-find_package(NLopt REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(NLoptCxx REQUIRED IMPORTED_TARGET nlopt_cxx)
 
 find_package(Boost REQUIRED COMPONENTS system)
 find_package(Threads REQUIRED)
@@ -31,6 +33,7 @@ add_executable(position_to_angles
 ament_target_dependencies(hand_driver
   rclcpp
   std_msgs
+  std_srvs
   sensor_msgs
   urdf
   ament_index_cpp
@@ -48,7 +51,7 @@ target_link_libraries(hand_driver
   Threads::Threads
 )
 target_link_libraries(position_to_angles
-  NLopt::nlopt_cxx
+  PkgConfig::NLoptCxx
 )
 target_include_directories(hand_driver PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -144,7 +147,7 @@ if(BUILD_TESTING)
     ament_index_cpp
   )
   target_link_libraries(test_hand_retargeting
-    NLopt::nlopt_cxx
+    PkgConfig::NLoptCxx
   )
   target_compile_definitions(test_hand_retargeting PRIVATE
     DEMO_TEST_URDF_PATH="${CMAKE_CURRENT_SOURCE_DIR}/urdf/dg5f_right.urdf"

@@ -16,7 +16,14 @@
   <arg name="retarget_image_landmarks_topic" default="/right_hand_image_landmarks"/>
   <arg name="dry_run" default="true"/>
   <arg name="hand_ip" default="169.254.186.72"/>
+  <arg name="hand_port" default="502"/>
   <arg name="hand_type" default="right"/>
+  <arg name="auto_start_control" default="false"/>
+  <arg name="write_hz" default="30.0"/>
+  <arg name="state_read_hz" default="10.0"/>
+  <arg name="max_command_velocity" default="0.35"/>
+  <arg name="command_timeout_ms" default="300"/>
+  <arg name="reconnect_period_ms" default="1000"/>
   <arg name="retarget_mode" default="adaptive_analytical"/>
   <arg name="relative_depth_scale" default="0.35"/>
   <arg name="filter_min_cutoff" default="1.2"/>
@@ -125,8 +132,15 @@
 
     <param name="dry_run" value="$(var dry_run)"/>
     <param name="ip" value="$(var hand_ip)"/>
+    <param name="port" value="$(var hand_port)"/>
     <param name="hand_type" value="$(var hand_type)"/>
     <param name="urdf_path" value="$(var urdf_path)"/>
+    <param name="auto_start_control" value="$(var auto_start_control)"/>
+    <param name="write_hz" value="$(var write_hz)"/>
+    <param name="state_read_hz" value="$(var state_read_hz)"/>
+    <param name="max_command_velocity" value="$(var max_command_velocity)"/>
+    <param name="command_timeout_ms" value="$(var command_timeout_ms)"/>
+    <param name="reconnect_period_ms" value="$(var reconnect_period_ms)"/>
 
   </node>
 

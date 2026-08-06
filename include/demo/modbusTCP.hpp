@@ -46,43 +46,69 @@ class ModbusClient {
   // Modbus 서버에 연결 (기본 타임아웃: 5초)
   bool connect(int timeout_seconds = 5) {
     try {
+      if (timeout_seconds <= 0) {
+        throw std::invalid_argument("connect timeout must be positive");
+      }
+
       // Close existing connection if any
       disconnect();
-      
+
       // Create resolver
       boost::asio::ip::tcp::resolver resolver(io_service_);
       boost::system::error_code ec;
       boost::asio::ip::tcp::resolver::query query(host_, std::to_string(port_));
       auto endpoints = resolver.resolve(query, ec);
-      
+
       if (ec) {
         std::cerr << "Resolver error: " << ec.message() << std::endl;
         return false;
       }
-      
-      // Set up socket
-      socket_.open(boost::asio::ip::tcp::v4(), ec);
-      if (ec) {
-        std::cerr << "Socket open error: " << ec.message() << std::endl;
-        return false;
-      }
-      
-      // Set socket options for timeout
-      socket_.set_option(boost::asio::socket_base::linger(true, timeout_seconds), ec);
-      
-      // Use synchronous connect directly
-      boost::system::error_code connect_ec;
-      boost::asio::connect(socket_, endpoints, connect_ec);
-      
+
+      // A synchronous Asio connect has no deadline. Use a timer so an absent
+      // gripper cannot block the ROS executor for the operating system's full
+      // TCP retry period.
+      io_service_.restart();
+      boost::asio::steady_timer timer(io_service_);
+      boost::system::error_code connect_ec = boost::asio::error::would_block;
+      bool connect_finished = false;
+      bool connect_timed_out = false;
+
+      timer.expires_after(std::chrono::seconds(timeout_seconds));
+      timer.async_wait(
+        [this, &connect_finished, &connect_timed_out](
+          const boost::system::error_code & timer_ec)
+        {
+          if (!timer_ec && !connect_finished) {
+            connect_timed_out = true;
+            boost::system::error_code ignored_ec;
+            socket_.cancel(ignored_ec);
+          }
+        });
+
+      boost::asio::async_connect(
+        socket_, endpoints,
+        [&connect_ec, &connect_finished, &timer](
+          const boost::system::error_code & result,
+          const boost::asio::ip::tcp::endpoint &)
+        {
+          connect_ec = result;
+          connect_finished = true;
+          boost::system::error_code ignored_ec;
+          timer.cancel(ignored_ec);
+        });
+      io_service_.run();
+
       if (connect_ec) {
-        std::cerr << "Connection error: " << connect_ec.message() << std::endl;
+        std::cerr << "Connection error: "
+                  << (connect_timed_out ? "timed out" : connect_ec.message())
+                  << std::endl;
         socket_.close(ec);
         return false;
       }
-      
+
       // Set timeout for reads/writes
       setTimeout(timeout_seconds * 1000);
-      
+
       std::cout << "Connected to " << host_ << ":" << port_ << std::endl;
       return true;
     } 

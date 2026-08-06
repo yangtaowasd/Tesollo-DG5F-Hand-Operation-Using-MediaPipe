@@ -140,7 +140,48 @@ ros2 launch demo hand_tracking.launch.xml \
 也可以用 `enable_landmark_smoothing:=false` 或
 `draw_palm_coordinate_system:=false` 单独关闭对应功能。
 
-确认输出正确后，显式设置 `dry_run:=false` 才会连接并控制硬件。
+## DG5F 实机运行
+
+实机采用两级保护：`dry_run:=false` 只建立 Modbus TCP 连接并读取关节状态，
+不会启动电机控制；随后必须人工调用 `/hand_driver/set_control` 才会写入目标。
+通信中断后驱动会自动撤销软件解锁，重连后不会自行恢复运动。
+
+首次上实机前，请让机械手悬空、清空工作区，并确保实体急停或断电手段就在手边。
+先以只读状态启动（右手默认 IP 为 `169.254.186.72`）：
+
+```bash
+ros2 launch demo hand_tracking.launch.xml \
+  dry_run:=false auto_start_control:=false \
+  hand_ip:=169.254.186.72 max_command_velocity:=0.35
+```
+
+此时机械手不应运动。另开终端确认驱动持续发布 20 个实机关节：
+
+```bash
+ros2 topic echo /joint_states --once
+```
+
+确认识别姿态、左右手类型和关节方向都正确后，保持被跟踪的人手处于机械手当前
+姿态附近，再人工解锁：
+
+```bash
+ros2 service call /hand_driver/set_control \
+  std_srvs/srv/SetBool "{data: true}"
+```
+
+驱动会以解锁瞬间的实机位置作为限速起点，并等待一帧新的视觉目标。首次联调建议
+保持 `max_command_velocity:=0.35`（约 20°/s）；确认无误后再逐步增加。
+
+软件停机命令为：
+
+```bash
+ros2 service call /hand_driver/set_control \
+  std_srvs/srv/SetBool "{data: false}"
+```
+
+该命令不能替代实体急停。正常退出节点时驱动也会发送停止控制命令；网络已经中断时，
+软件无法保证停机，必须使用设备侧急停或断电。不要在首次实机联调时设置
+`auto_start_control:=true`。
 
 CPU 占用偏高时，可把单帧最大优化次数从 50 降到 20–30：
 

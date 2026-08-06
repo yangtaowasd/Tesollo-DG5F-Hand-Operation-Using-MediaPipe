@@ -28,6 +28,10 @@
 
 #pragma once
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <memory>
@@ -55,7 +59,9 @@ public:
   virtual ~DG5F_TCP() = default;
 
   void connect() {
-    ModbusClient_->connect();
+    if (!ModbusClient_->connect()) {
+      throw std::runtime_error("failed to connect to DG5F Modbus server");
+    }
   }
 
   // Add missing get_data method
@@ -119,11 +125,26 @@ public:
     return velocities;
   }
   
-  bool set_position_rad(std::vector<double> positions) {
+  bool set_position_rad(const std::vector<double> & positions) {
+    if (positions.size() != MOTOR_NUM) {
+      throw std::invalid_argument("DG5F position command must contain 20 joints");
+    }
+
     std::vector<uint16_t> position_int(positions.size());
-    
+
     for (size_t i = 0; i < positions.size(); i++) {
-      position_int[i] = static_cast<uint16_t>(positions[i] / RAD_SCALE);
+      if (!std::isfinite(positions[i])) {
+        throw std::invalid_argument("DG5F position command contains a non-finite value");
+      }
+
+      const auto encoder_count = std::lround(positions[i] / RAD_SCALE);
+      if (encoder_count < std::numeric_limits<int16_t>::min() ||
+        encoder_count > std::numeric_limits<int16_t>::max())
+      {
+        throw std::out_of_range("DG5F position command exceeds int16 register range");
+      }
+
+      position_int[i] = static_cast<uint16_t>(static_cast<int16_t>(encoder_count));
     }
     
     ModbusClient_->writeMultiRegisters(MOTOR1_TARGET_POSITION, position_int);
