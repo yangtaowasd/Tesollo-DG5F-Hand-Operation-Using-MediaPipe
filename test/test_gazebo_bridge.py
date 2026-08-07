@@ -3,7 +3,12 @@
 import math
 import unittest
 
-from dg5f_gazebo_bridge import joint_names, make_trajectory, validated_target
+from dg5f_gazebo import (
+    closed_pose,
+    joint_names,
+    make_trajectory,
+    validated_target,
+)
 
 
 class GazeboBridgeTest(unittest.TestCase):
@@ -34,6 +39,15 @@ class GazeboBridgeTest(unittest.TestCase):
         self.assertEqual(list(message.points[0].positions), [0.25] * 40)
         self.assertEqual(message.points[0].time_from_start.sec, 0)
         self.assertEqual(message.points[0].time_from_start.nanosec, 80_000_000)
+
+    def test_demo_pose_mirrors_thumb_direction(self):
+        right = closed_pose("right")
+        left = closed_pose("left")
+
+        self.assertEqual(len(right), 20)
+        self.assertGreater(right[2], 0.0)
+        self.assertLess(left[2], 0.0)
+        self.assertEqual(right[6], left[6])
 
 
 if __name__ == "__main__":

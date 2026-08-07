@@ -42,8 +42,6 @@ public:
       this->declare_parameter<std::string>("joint_state_topic", "/joint_states");
 
     dry_run_ = this->declare_parameter<bool>("dry_run", true);
-    auto_start_control_ =
-      this->declare_parameter<bool>("auto_start_control", false);
     write_hz_ = this->declare_parameter<double>("write_hz", 30.0);
     state_read_hz_ = this->declare_parameter<double>("state_read_hz", 10.0);
     max_command_velocity_ =
@@ -98,15 +96,6 @@ public:
 
     if (!dry_run_) {
       reconnect_if_needed(true);
-      if (auto_start_control_) {
-        std::string message;
-        if (!set_control_enabled(true, message)) {
-          RCLCPP_ERROR(
-            this->get_logger(),
-            "Failed to auto-start DG5F control: %s",
-            message.c_str());
-        }
-      }
     }
 
     RCLCPP_INFO(
@@ -424,7 +413,6 @@ private:
   int port_{502};
   std::string hand_type_;
   bool dry_run_{true};
-  bool auto_start_control_{false};
   bool control_enabled_{false};
   double write_hz_{30.0};
   double state_read_hz_{10.0};

@@ -71,8 +71,7 @@ install(TARGETS
 
 install(PROGRAMS
   src/mediapipe_node.py
-  src/dg5f_gazebo_bridge.py
-  src/dg5f_gazebo_demo.py
+  src/dg5f_gazebo.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -87,14 +86,9 @@ install(DIRECTORY
   DESTINATION include
 )
 
-install(DIRECTORY
-  launch/
-  DESTINATION share/${PROJECT_NAME}
-)
-
-install(DIRECTORY
-  models/
-  DESTINATION share/${PROJECT_NAME}/models
+install(FILES
+  launch/demo.launch.py
+  DESTINATION share/${PROJECT_NAME}/launch
 )
 
 install(DIRECTORY
@@ -107,9 +101,33 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}/config
 )
 
+set(DG5F_RUNTIME_ASSET_ARCHIVE
+  "${CMAKE_CURRENT_SOURCE_DIR}/assets/runtime_assets.tar.gz"
+)
+set(DG5F_RUNTIME_ASSET_BUILD_DIR
+  "${CMAKE_CURRENT_BINARY_DIR}/dg5f_runtime_assets"
+)
+file(REMOVE_RECURSE "${DG5F_RUNTIME_ASSET_BUILD_DIR}")
+file(MAKE_DIRECTORY "${DG5F_RUNTIME_ASSET_BUILD_DIR}")
+execute_process(
+  COMMAND
+    "${CMAKE_COMMAND}" -E tar xzf
+    "${DG5F_RUNTIME_ASSET_ARCHIVE}"
+  WORKING_DIRECTORY "${DG5F_RUNTIME_ASSET_BUILD_DIR}"
+  RESULT_VARIABLE DG5F_RUNTIME_ASSET_EXTRACT_RESULT
+)
+if(NOT DG5F_RUNTIME_ASSET_EXTRACT_RESULT EQUAL 0)
+  message(FATAL_ERROR "Failed to extract runtime assets")
+endif()
+
 install(DIRECTORY
-  meshes/
+  "${DG5F_RUNTIME_ASSET_BUILD_DIR}/meshes/"
   DESTINATION share/${PROJECT_NAME}/meshes
+)
+
+install(DIRECTORY
+  "${DG5F_RUNTIME_ASSET_BUILD_DIR}/models/"
+  DESTINATION share/${PROJECT_NAME}/models
 )
 
 install(DIRECTORY
