@@ -1,3 +1,5 @@
+未完成
+
 # DG5F MediaPipe 控制
 
 ROS 2 Humble 下的 DG5F 灵巧手控制包。摄像头画面经 MediaPipe 生成手部关键点，
